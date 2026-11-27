@@ -27,3 +27,15 @@ def request_action(name, enabled, settings, exception_reading=0, exception_typin
 
 def silent_mode(mode, ghost):
     return int(mode) == 2 or (int(mode) == 1 and ghost)
+
+
+def clean_deleted_label(value, labels):
+    """Remove only known plugin labels at time-string boundaries."""
+    import re
+    tokens=sorted({str(x).strip() for x in labels if str(x).strip()},key=len,reverse=True)
+    text=str(value or '')
+    if not tokens:return text
+    pattern='(?:'+'|'.join(re.escape(x) for x in tokens)+')'
+    text=re.sub(r'^(?:'+pattern+r'\s*[·,]\s*)+','',text)
+    text=re.sub(r'(?:\s*·\s*'+pattern+r')+$','',text)
+    return text

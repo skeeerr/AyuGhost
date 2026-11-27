@@ -8,11 +8,12 @@
 import math
 import time
 import threading
+from ghost_marker import bitmap as ghost_bitmap
 from collections import OrderedDict
 from java import jclass, dynamic_proxy
 from base_plugin import MethodHook
 from hook_utils import find_class,get_private_field,set_private_field
-from policy import READING,TYPING,STORIES,OUTGOING,request_action,silent_mode
+from policy import READING,TYPING,STORIES,OUTGOING,request_action,silent_mode,clean_deleted_label
 
 Runnable=jclass('java.lang.Runnable')
 class Task(dynamic_proxy(Runnable)):
@@ -86,6 +87,9 @@ class Callback(MethodHook):
 class Native:
     def __init__(self,plugin):
         self.p=plugin;self.active=True;self.handles=[];self.failures=[];self.callbacks=[]
+        self.cells=OrderedDict();self.marker_labels={'deleted'};self.snapshots=OrderedDict();self.refresh_pending=set()
+        settings=getattr(plugin,'get_setting',None)
+        if settings:self.marker_labels.update(settings('markerHistory',[]) or [])
         self.errors={};self.bypass={};self.unfiltered=set();self.last_offline={}
         self.filter_patterns=[];self.lock=threading.RLock();self.suppress_until=0
         self.refresh_filters()
@@ -118,41 +122,68 @@ class Native:
         else:self.failures.append(clazz+'.'+method+': matching method missing')
     def start(self):
         # All targets and overload guards are visible to the scanner and reviewer.
-        self.hook('org.telegram.tgnet.ConnectionsManager','sendRequestInternal',self.request,self.request_after,counts={10})
-        self.hook('org.telegram.messenger.MessagesStorage','markMessagesAsDeletedInternal',self.storage_delete,counts={5})
-        self.hook('org.telegram.messenger.MessagesController','deleteMessages',self.manual_delete,counts={7})
-        self.hook('org.telegram.ui.ChatActivity','processDeletedMessages',self.chat_delete,counts={4})
-        self.hook('org.telegram.messenger.NotificationsController','removeDeletedMessagesFromNotifications',self.notifications_delete,counts={2})
-        self.hook('org.telegram.messenger.MessagesController','processUpdateArray',self.capture_edits,counts={5})
-        self.hook('org.telegram.ui.ChatActivity','processNewMessages',self.chat_messages,counts={4})
-        self.hook('org.telegram.ui.ChatActivity','didReceivedNotification',self.loaded_messages,counts={3})
-        self.hook('org.telegram.ui.Cells.ChatMessageCell','measureTime',after=self.measure_time,counts={1})
-        self.hook('org.telegram.ui.Cells.ChatMessageCell','setMessageObject',after=self.cell_alpha)
-        self.hook('org.telegram.messenger.MessagesController','checkDeletingTask',self.no_expiry,counts={1})
-        self.hook('org.telegram.ui.SecretVoicePlayer','dismiss',self.voice_dismiss)
-        self.hook('org.telegram.ui.ChatActivity','sendSecretMediaDelete',self.secret_delete,counts={1})
-        self.hook('org.telegram.ui.ChatActivity','sendSecretMessageRead',self.secret_read,counts={1})
-        self.hook('org.telegram.messenger.MessagesController','isChatNoForwards',self.allow_forwards,counts={1})
-        self.hook('org.telegram.messenger.MessagesController','isUserNoForwards',self.allow_forwards,counts={1})
-        self.hook('org.telegram.messenger.MessageObject','canForwardMessage',self.can_forward,counts={0})
-        self.hook('org.telegram.ui.ChatActivity','hasSelectedNoforwardsMessage',self.allow_forwards,counts={0})
-        self.hook('org.telegram.messenger.SendMessagesHelper','sendMessage',self.send_message,counts={1})
-        self.hook('org.telegram.ui.ChatActivity','openScheduledMessages',self.scheduled_open,counts={2})
-        self.hook('org.telegram.messenger.MessagesController','getDialogs',after=self.dialogs_result,counts={1})
-        self.hook('org.telegram.ui.DialogsActivity','getDialogsArray',after=self.dialogs_result)
-        self.hook('org.telegram.messenger.MessagesController','processLoadedDialogs',self.loaded_dialogs)
-        self.hook('org.telegram.messenger.NotificationsController','processNewMessages',self.filter_notifications)
-        self.hook('org.telegram.ui.Cells.DialogCell','buildLayout',self.dialog_preview,counts={0})
-        self.hook('org.telegram.messenger.UserConfig','isPremium',self.local_premium,counts={0})
-        self.hook('android.view.Window','setFlags',self.window_flags,counts={2})
-        self.hook('android.view.WindowManagerImpl','addView',self.add_window,counts={2})
-        self.hook('org.telegram.messenger.FlagSecureReason','attach',self.secure_attach)
+        if self.enabled('ghostEnabled') or bool(self.p.archive.exceptions) or self.enabled('readOnInteract') or self.enabled('useSchedule'):
+            self.hook('org.telegram.tgnet.ConnectionsManager','sendRequestInternal',self.request,self.request_after,counts={10})
+        if self.enabled('saveDeleted'):
+            self.hook('org.telegram.messenger.MessagesStorage','markMessagesAsDeletedInternal',self.storage_delete,counts={4,5})
+        if self.enabled('saveDeleted'):
+            self.hook('org.telegram.messenger.MessagesController','deleteMessages',self.manual_delete,counts={7})
+        if self.enabled('saveDeleted'):
+            self.hook('org.telegram.ui.ChatActivity','processDeletedMessages',self.chat_delete,counts={4})
+        if self.enabled('saveDeleted'):
+            self.hook('org.telegram.messenger.NotificationsController','removeDeletedMessagesFromNotifications',self.notifications_delete,counts={2})
+        if self.enabled('saveEdits'):
+            self.hook('org.telegram.messenger.MessagesController','processUpdateArray',self.capture_edits,counts={5})
+        if self.enabled('saveDeleted') or self.enabled('saveEdits') or bool(self.p.archive.hidden) or self.enabled('filtersEnabled'):
+            self.hook('org.telegram.ui.ChatActivity','processNewMessages',self.chat_messages,counts={4})
+        if self.enabled('saveDeleted') or self.enabled('saveEdits') or bool(self.p.archive.hidden) or self.enabled('filtersEnabled'):
+            self.hook('org.telegram.ui.ChatActivity','didReceivedNotification',self.loaded_messages,counts={3})
+        if self.enabled('saveDeleted') or bool(self.p.archive.deleted):
+            self.hook('org.telegram.ui.Cells.ChatMessageCell','measureTime',after=self.measure_time,counts={1})
+        if self.enabled('saveDeleted') or bool(self.p.archive.deleted):
+            self.hook('org.telegram.ui.Cells.ChatMessageCell','setMessageObject',after=self.cell_alpha)
+        if self.enabled('saveOneTime'):
+            self.hook('org.telegram.messenger.MessagesController','checkDeletingTask',self.no_expiry,counts={1})
+        if self.enabled('saveOneTime'):
+            self.hook('org.telegram.ui.SecretVoicePlayer','dismiss',self.voice_dismiss)
+        if self.enabled('saveOneTime'):
+            self.hook('org.telegram.ui.ChatActivity','sendSecretMediaDelete',self.secret_delete,counts={1})
+        if self.enabled('saveOneTime'):
+            self.hook('org.telegram.ui.ChatActivity','sendSecretMessageRead',self.secret_read,counts={1})
+        if self.enabled('noForwards'):
+            self.hook('org.telegram.messenger.MessagesController','isChatNoForwards',self.allow_forwards,counts={1})
+        if self.enabled('noForwards'):
+            self.hook('org.telegram.messenger.MessagesController','isUserNoForwards',self.allow_forwards,counts={1})
+        if self.enabled('noForwards'):
+            self.hook('org.telegram.messenger.MessageObject','canForwardMessage',self.can_forward,counts={0})
+        if self.enabled('noForwards'):
+            self.hook('org.telegram.ui.ChatActivity','hasSelectedNoforwardsMessage',self.allow_forwards,counts={0})
+        if self.enabled('readOnInteract') or self.enabled('useSchedule') or bool(self.p.option('sendSilenceValue')) or self.enabled('saveDeleted') or bool(self.p.archive.deleted):
+            self.hook('org.telegram.messenger.SendMessagesHelper','sendMessage',self.send_message,counts={1})
+        if self.enabled('useSchedule'):
+            self.hook('org.telegram.ui.ChatActivity','openScheduledMessages',self.scheduled_open,counts={2})
+        if bool(self.p.archive.hidden):
+            self.hook('org.telegram.messenger.MessagesController','getDialogs',after=self.dialogs_result,counts={1})
+        if bool(self.p.archive.hidden):
+            self.hook('org.telegram.ui.DialogsActivity','getDialogsArray',after=self.dialogs_result)
+        if bool(self.p.archive.hidden):
+            self.hook('org.telegram.messenger.MessagesController','processLoadedDialogs',self.loaded_dialogs)
+        if bool(self.p.archive.hidden) or self.enabled('filtersEnabled'):
+            self.hook('org.telegram.messenger.NotificationsController','processNewMessages',self.filter_notifications)
+        if bool(self.p.archive.hidden) or self.enabled('filtersEnabled'):
+            self.hook('org.telegram.ui.Cells.DialogCell','buildLayout',self.dialog_preview,counts={0})
+        if self.enabled('localPremium'):
+            self.hook('org.telegram.messenger.UserConfig','isPremium',self.local_premium,counts={0})
+        if self.enabled('ignoreFlagSecure'):
+            self.hook('android.view.Window','setFlags',after=self.window_flags,counts={2})
+        if self.enabled('ignoreFlagSecure'):
+            self.hook('android.view.WindowManagerImpl','addView',after=self.add_window,counts={2})
     def stop(self):
         self.active=False
         for h in reversed(self.handles):
             try:self.p.unhook_method(h)
             except Exception as e:self.p.log('AyuGhost unhook: '+str(e))
-        self.handles.clear();self.callbacks.clear();self.bypass.clear();self.unfiltered.clear()
+        self.snapshots.clear();self.cells.clear();self.handles.clear();self.callbacks.clear();self.bypass.clear();self.unfiltered.clear()
     def enabled(self,key):return bool(self.p.option(key))
     def refresh_filters(self):
         Pattern=jclass('java.util.regex.Pattern');patterns=[]
@@ -212,11 +243,23 @@ class Native:
             else:r=jclass('org.telegram.tgnet.TLRPC$TL_messages_readHistory')();r.peer=controller.getInputPeer(int(did))
         else:r=jclass('org.telegram.tgnet.TLRPC$TL_messages_readHistory')();r.peer=controller.getInputPeer(int(did))
         r.max_id=int(mid);self.send_request(a,r)
-    def remember(self,obj,a,edited=False):
+    def remember(self,obj,a,edited=False,full=False):
+        if not (self.enabled('saveDeleted') or self.enabled('saveEdits')):return
         owner=field(obj,'messageOwner',obj);did=dialog(obj);mid=message_id(obj)
         if not did or mid<=0:return
-        if not (self.enabled('saveDeleted') or self.enabled('saveEdits')):return
-        self.p.archive.snapshot(a,did,mid,int(field(owner,'date',0)),str(field(owner,'message','') or ''),serialize(owner),edited)
+        date=int(field(owner,'date',0));text=str(field(owner,'message','') or '')
+        stamp=(date,text,int(field(owner,'edit_date',0)),bool(edited),bool(full))
+        key=(int(a),did,mid)
+        with self.lock:
+            if self.snapshots.get(key)==stamp:return
+            self.snapshots[key]=stamp;self.snapshots.move_to_end(key)
+            while len(self.snapshots)>2048:self.snapshots.popitem(last=False)
+        data=None
+        # Full payload capture is only requested from the Telegram storage queue.
+        if full:
+            try:data=serialize(owner)
+            except Exception as e:self.p.log('AyuGhost snapshot serialization: '+str(e))
+        self.p.archive.snapshot(a,did,mid,date,text,data,edited)
     def storage_messages(self,storage,did,mids):
         if not mids:return []
         numbers=','.join(str(int(mid)) for mid in mids)
@@ -244,10 +287,10 @@ class Native:
             else:archive.append(mid)
         if not archive:return
         for message in self.storage_messages(param.thisObject,did,archive):
-            actual=dialog(message);self.remember(message,a)
+            actual=dialog(message);self.remember(message,a,full=True)
             self.p.archive.mark(a,actual,[message_id(message)])
         if keep:param.args[1]=java_list(keep)
-        else:param.setResult(None)
+        else:param.setResult(java_list([]))
         self.refresh(a)
     def manual_delete(self,param):
         if not self.enabled('saveDeleted') or int(param.args[6])!=0:return
@@ -274,8 +317,8 @@ class Native:
                 if not self.active:return
                 try:
                     previous=self.storage_messages(storage,dialog(message),[message_id(message)])
-                    if previous:self.remember(previous[0],a)
-                    self.remember(message,a,edited=True)
+                    if previous:self.remember(previous[0],a,full=True)
+                    self.remember(message,a,edited=True,full=True)
                 except Exception as e:self.p.log('AyuGhost edit capture: '+str(e))
             storage.getStorageQueue().postRunnable(Task(capture))
     def hidden_message(self,obj):
@@ -304,27 +347,56 @@ class Native:
         messages.clear();messages.addAll(java_list(kept))
     def measure_time(self,param):
         obj=param.args[0];cell=param.thisObject
-        if not self.p.archive.is_deleted(dialog(obj),message_id(obj)):return
+        if not self.p.archive.is_deleted(dialog(obj),message_id(obj),account(cell)):return
         current=str(field(cell,'currentTimeString','') or '')
-        mark=str(self.p.option('deletedMark'))
-        if mark and not current.endswith(' · '+mark):
-            text=current+' · '+mark
-            styled=jclass('android.text.SpannableStringBuilder')(text)
-            if self.enabled('redDeletedMark'):
-                Theme=jclass('org.telegram.ui.ActionBar.Theme')
-                color=cell.getThemedColor(Theme.key_color_red)
-                span=jclass('android.text.style.ForegroundColorSpan')(color)
-                styled.setSpan(span,len(current)+3,len(text),33)
-            put(cell,'currentTimeString',styled)
-            paint=jclass('org.telegram.ui.ActionBar.Theme').chat_timePaint
-            width=int(math.ceil(paint.measureText(text)))
-            old=int(field(cell,'timeTextWidth',0))
-            put(cell,'timeTextWidth',width)
-            put(cell,'timeWidth',int(field(cell,'timeWidth',0))+width-old)
+        self.marker_labels.update({'deleted','🗑','🗑️','🗑\ufe0e','\ufffc',str(self.p.option('deletedMark') or '')})
+        base=clean_deleted_label(current,self.marker_labels)
+        # ImageSpan uses a single object replacement character, not an emoji glyph.
+        base=base.lstrip('\ufffc ').strip()
+        Theme=jclass('org.telegram.ui.ActionBar.Theme');paint=Theme.chat_timePaint
+        Android=jclass('org.telegram.messenger.AndroidUtilities')
+        size=int(Android.dp(14))
+        resources=jclass('org.telegram.messenger.ApplicationLoader').applicationContext.getResources()
+        drawable=jclass('android.graphics.drawable.BitmapDrawable')(resources,ghost_bitmap())
+        drawable.setBounds(0,0,size,size)
+        styled=jclass('android.text.SpannableStringBuilder')('\ufffc '+base)
+        span=jclass('android.text.style.ImageSpan')(drawable,1)
+        styled.setSpan(span,0,1,33)
+        old=int(field(cell,'timeTextWidth',0))
+        width=size+int(math.ceil(paint.measureText(' '+base)))
+        put(cell,'currentTimeString',styled)
+        put(cell,'timeTextWidth',width)
+        put(cell,'timeWidth',int(field(cell,'timeWidth',0))+width-old)
     def cell_alpha(self,param):
-        obj=param.args[0]
-        alpha=.55 if self.enabled('translucentDeleted') and self.p.archive.is_deleted(dialog(obj),message_id(obj)) else 1.0
-        param.thisObject.setTransitionAlpha(alpha)
+        obj=param.args[0];cell=param.thisObject
+        if obj is None:cell.setTransitionAlpha(1.0);return
+        a=account(cell)
+        deleted=self.p.archive.is_deleted(dialog(obj),message_id(obj),account(param.thisObject))
+        # Backfill only preserved messages, once per cached revision.
+        if deleted:self.remember(obj,a)
+        alpha=.55 if self.enabled('translucentDeleted') and deleted else 1.0
+        cell.setTransitionAlpha(alpha)
+        if not deleted:return
+        # Native short-text bubbles may have been sized before measureTime.
+        # Reserve the complete measured time row before onLayout builds timeLayout.
+        if deleted and int(field(obj,'type',-1))==0 and field(cell,'currentPosition') is None:
+            Android=jclass('org.telegram.messenger.AndroidUtilities')
+            minimum=int(field(cell,'timeWidth',0))+int(Android.dp(38))
+            width=int(field(cell,'backgroundWidth',0))
+            if minimum>width:
+                put(cell,'backgroundWidth',minimum);put(cell,'wasLayout',False)
+        key=int(jclass('java.lang.System').identityHashCode(cell))
+        self.cells[key]=jclass('java.lang.ref.WeakReference')(cell)
+        self.cells.move_to_end(key)
+        while len(self.cells)>256:self.cells.popitem(last=False)
+    def redraw_cells(self):
+        def redraw():
+            for key,ref in list(self.cells.items()):
+                cell=ref.get()
+                if cell is None:self.cells.pop(key,None);continue
+                try:cell.forceResetMessageObject();cell.requestLayout();cell.invalidate()
+                except Exception as e:self.p.log('AyuGhost redraw: '+str(e))
+        jclass('org.telegram.messenger.AndroidUtilities').runOnUIThread(Task(redraw))
     def no_expiry(self,param):
         if self.enabled('saveOneTime'):param.setResult(False)
     def voice_dismiss(self,param):
@@ -351,7 +423,7 @@ class Native:
                 put(params,'scheduleDate',int(now)+delay);self.suppress_until=time.monotonic()+1
         # Convert an unavailable reply to an explicit quote, never drop the outgoing text.
         reply=field(params,'replyToMsg')
-        if reply is not None and self.p.archive.is_deleted(dialog(reply),message_id(reply)):
+        if reply is not None and self.p.archive.is_deleted(dialog(reply),message_id(reply),account(param.thisObject)):
             quote=str(field(reply,'messageText','') or '')
             if quote and field(params,'message') is not None:
                 put(params,'message','> '+quote.replace('\n','\n> ')+'\n\n'+str(params.message))
@@ -371,7 +443,7 @@ class Native:
             for i in range(result.size()-1,-1,-1):
                 if self.p.archive.hidden.get(int(field(result.get(i),'id',0)),(False,False))[0]:result.remove(i)
     def filter_notifications(self,param):
-        if not len(param.args) or not self.p.archive.hidden:return
+        if not len(param.args) or not (self.p.archive.hidden or self.enabled('filtersEnabled')):return
         param.args[0]=java_list([obj for obj in seq(param.args[0]) if not self.hidden_message(obj)])
     def dialog_preview(self,param):
         obj=field(param.thisObject,'message')
@@ -381,13 +453,33 @@ class Native:
     def local_premium(self,param):
         if self.enabled('localPremium'):param.setResult(True)
     def window_flags(self,param):
-        if self.enabled('ignoreFlagSecure'):param.args[0]=int(param.args[0])&~8192
+        # Run after Android has consumed the original, correctly boxed args.
+        # Assigning a Python int into MethodHookParam.args (Object[]) can box
+        # it as Long, which is invalid when reflection invokes setFlags(int,int).
+        if not self.enabled('ignoreFlagSecure') or param.hasThrowable():return
+        flags=int(param.args[0]);mask=int(param.args[1])
+        if flags & mask & 8192:
+            # clearFlags uses the framework's typed call. Its nested setFlags
+            # has flags=0, so this callback cannot recursively clear forever.
+            param.thisObject.clearFlags(8192)
     def add_window(self,param):
-        if self.enabled('ignoreFlagSecure'):
-            lp=param.args[1];put(lp,'flags',int(field(lp,'flags',0))&~8192)
-    def secure_attach(self,param):
-        if self.enabled('ignoreFlagSecure'):param.setResult(None)
+        # Preserve addView's arguments and lifecycle; update attached layout
+        # only after the framework has successfully added the view.
+        if not self.enabled('ignoreFlagSecure') or param.hasThrowable():return
+        view=param.args[0];lp=param.args[1]
+        flags=int(field(lp,'flags',0))
+        if flags & 8192:
+            put(lp,'flags',flags & ~8192)
+            param.thisObject.updateViewLayout(view,lp)
     def refresh(self,a):
+        a=int(a)
+        with self.lock:
+            if a in self.refresh_pending:return
+            self.refresh_pending.add(a)
         center=jclass('org.telegram.messenger.NotificationCenter')
-        def update():center.getInstance(int(a)).postNotificationName(center.dialogsNeedReload,[])
+        def update():
+            try:
+                if self.active:center.getInstance(a).postNotificationName(center.dialogsNeedReload,[])
+            finally:
+                with self.lock:self.refresh_pending.discard(a)
         jclass('org.telegram.messenger.AndroidUtilities').runOnUIThread(Task(update))

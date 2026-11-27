@@ -1,8 +1,8 @@
 {
   "id": "ayughost_source_test",
-  "name": "AyuGhost · Source Test",
-  "version": "1.0.1",
-  "description": "Тестовый Python-перенос AyuGhost без DEX. Функции и ограничения перечислены в KNOWN_LIMITATIONS.md.",
+  "name": "AyuGhost",
+  "version": "1.0",
+  "description": "Режим призрака, архив сообщений, история правок и фильтры.",
   "author": "@internetmodel | @skerbio",
   "icon": "pfsdpsfdpsdfpfsd_by_fStikBot/2",
   "app_version": ">=13.1.1",
